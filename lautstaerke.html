@@ -1,0 +1,369 @@
+<!doctype html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Lautstärke-Ampel</title>
+  <style>
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: grid;
+      place-items: center;
+      background: #f4f6f8;
+      font-family: system-ui, Arial, sans-serif;
+      color: #17202a;
+    }
+
+    main {
+      width: min(92vw, 620px);
+      padding: 28px;
+      text-align: center;
+      background: white;
+      border-radius: 24px;
+      box-shadow: 0 8px 28px #0002;
+    }
+
+    h1 {
+      margin: 0 0 8px;
+      font-size: clamp(1.5rem, 5vw, 2.3rem);
+    }
+
+    #light {
+      width: 120px;
+      height: 120px;
+      margin: 22px auto 14px;
+      border-radius: 50%;
+      background: #aab2bd;
+      box-shadow: inset 0 0 18px #0003, 0 0 22px #0002;
+      transition: .25s;
+    }
+
+    #status {
+      font-size: 1.5rem;
+      font-weight: 800;
+    }
+
+    #average {
+      margin: 8px;
+      font-size: 1.15rem;
+    }
+
+    button {
+      margin: 8px;
+      padding: 12px 22px;
+      border: 0;
+      border-radius: 12px;
+      background: #1459c7;
+      color: white;
+      font-size: 1rem;
+      font-weight: 700;
+      cursor: pointer;
+    }
+
+    button:disabled {
+      opacity: .5;
+      cursor: default;
+    }
+
+    details {
+      margin: 22px 0 12px;
+      padding: 14px;
+      border: 1px solid #d9dfe7;
+      border-radius: 12px;
+      text-align: left;
+    }
+
+    summary {
+      font-weight: 700;
+      cursor: pointer;
+    }
+
+    .setting {
+      display: grid;
+      grid-template-columns: 1fr 120px;
+      gap: 12px;
+      align-items: center;
+      margin-top: 14px;
+    }
+
+    .setting label {
+      line-height: 1.35;
+    }
+
+    .setting input {
+      width: 100%;
+      padding: 8px;
+      border: 1px solid #aab2bd;
+      border-radius: 8px;
+      font: inherit;
+    }
+
+    .hint, .small {
+      color: #647181;
+      font-size: .85rem;
+      line-height: 1.45;
+    }
+
+    #settingsMessage {
+      min-height: 1.3em;
+      color: #b42318;
+      font-size: .9rem;
+    }
+
+    #note {
+      color: #4c5967;
+      font-size: .95rem;
+      line-height: 1.45;
+    }
+
+    @media (max-width: 440px) {
+      main { padding: 20px; }
+      .setting { grid-template-columns: 1fr 90px; }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Lautstärke-Ampel</h1>
+    <p>Durchschnitt der letzten <span id="windowLabel">15</span> Sekunden</p>
+
+    <div id="light" aria-hidden="true"></div>
+    <div id="status" role="status" aria-live="polite">Mikrofon starten</div>
+    <div id="average">— dBFS</div>
+    <div id="micInfo" class="small"></div>
+    <div id="elapsed" class="small">Noch keine Messung</div>
+
+    <button id="start">Mikrofon starten</button>
+    <button id="stop" disabled>Messung beenden</button>
+
+    <details>
+      <summary>Einstellungen</summary>
+
+      <div class="setting">
+        <label for="windowInput">Zeitraum für den Durchschnitt (Sekunden)</label>
+        <input id="windowInput" type="number" min="1" max="300" step="1" value="15">
+      </div>
+
+      <div class="setting">
+        <label for="greenInput">Schwellenwert von Grün zu Gelb (dBFS)</label>
+        <input id="greenInput" type="number" min="-90" max="0" step="1" value="-45">
+      </div>
+
+      <div class="setting">
+        <label for="redInput">Schwellenwert von Gelb zu Rot (dBFS)</label>
+        <input id="redInput" type="number" min="-90" max="0" step="1" value="-30">
+      </div>
+
+      <p class="hint">
+        Grün gilt unterhalb des ersten Schwellenwerts, Gelb zwischen den beiden
+        Schwellenwerten und Rot ab dem zweiten Schwellenwert.
+      </p>
+
+      <button id="applySettings" type="button">Einstellungen übernehmen</button>
+      <div id="settingsMessage" role="status"></div>
+    </details>
+
+    <p id="note">Grün: flüsterleise · Gelb: leise Gespräche · Rot: zu laut zum Arbeiten</p>
+    <p class="small">
+      Die Anzeige zeigt einen relativen Mikrofonwert (dBFS), keinen geeichten
+      Schalldruckpegel in dB(A).
+    </p>
+  </main>
+
+  <script>
+    const light = document.querySelector("#light");
+    const statusText = document.querySelector("#status");
+    const averageText = document.querySelector("#average");
+    const elapsedText = document.querySelector("#elapsed");
+    const windowLabel = document.querySelector("#windowLabel");
+    const startBtn = document.querySelector("#start");
+    const stopBtn = document.querySelector("#stop");
+    const applyBtn = document.querySelector("#applySettings");
+    const settingsMessage = document.querySelector("#settingsMessage");
+    const windowInput = document.querySelector("#windowInput");
+    const greenInput = document.querySelector("#greenInput");
+    const redInput = document.querySelector("#redInput");
+
+    let stream = null;
+    let context = null;
+    let analyser = null;
+    let timer = null;
+    let samples = [];
+    let startedAt = null;
+
+    let settings = {
+      windowSeconds: 15,
+      greenToYellow: -45,
+      yellowToRed: -30
+    };
+
+    function showAverage() {
+      if (!startedAt || !analyser) return;
+
+      const now = Date.now();
+      const windowMs = settings.windowSeconds * 1000;
+
+      samples = samples.filter(sample => now - sample.time <= windowMs);
+
+      const averagePower = samples.length
+        ? samples.reduce((total, sample) => total + sample.power, 0) / samples.length
+        : 0;
+
+      const db = averagePower > 0
+        ? 10 * Math.log10(averagePower)
+        : -90;
+
+      averageText.textContent = `${db.toFixed(1)} dBFS`;
+
+      const secondsMeasured = Math.min(
+        settings.windowSeconds,
+        Math.floor((now - startedAt) / 1000)
+      );
+
+      elapsedText.textContent =
+        `Messfenster: ${secondsMeasured} / ${settings.windowSeconds} Sekunden`;
+
+      let color;
+      let label;
+
+      if (db < settings.greenToYellow) {
+        color = "#22a447";
+        label = "Flüsterleise";
+      } else if (db < settings.yellowToRed) {
+        color = "#f4c430";
+        label = "Leise Gespräche";
+      } else {
+        color = "#e53935";
+        label = "Zu laut zum Arbeiten";
+      }
+
+      light.style.background = color;
+      light.style.boxShadow = `0 0 28px ${color}88, inset 0 0 18px #0003`;
+      statusText.textContent = label;
+    }
+
+    applyBtn.addEventListener("click", () => {
+      const windowSeconds = Number(windowInput.value);
+      const greenToYellow = Number(greenInput.value);
+      const yellowToRed = Number(redInput.value);
+
+      if (!Number.isFinite(windowSeconds) || windowSeconds < 1 || windowSeconds > 300) {
+        settingsMessage.textContent = "Der Zeitraum muss zwischen 1 und 300 Sekunden liegen.";
+        return;
+      }
+
+      if (!Number.isFinite(greenToYellow) || !Number.isFinite(yellowToRed) ||
+          greenToYellow < -90 || yellowToRed > 0 ||
+          greenToYellow >= yellowToRed) {
+        settingsMessage.textContent =
+          "Bitte gültige Schwellenwerte zwischen −90 und 0 eingeben. Grün-Gelb muss kleiner als Gelb-Rot sein.";
+        return;
+      }
+
+      settings = { windowSeconds, greenToYellow, yellowToRed };
+      windowLabel.textContent = windowSeconds;
+      settingsMessage.textContent = "Einstellungen übernommen.";
+
+      if (startedAt && analyser) showAverage();
+    });
+
+    startBtn.addEventListener("click", async () => {
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+  audio: {
+    autoGainControl: { exact: false },
+    noiseSuppression: { exact: false },
+    echoCancellation: { exact: false }
+  }
+});
+
+const audioTrack = stream.getAudioTracks()[0];
+const actualSettings = audioTrack.getSettings();
+
+const micInfo = document.querySelector("#micInfo");
+const processingNames = {
+  autoGainControl: "automatische Verstärkung",
+  noiseSuppression: "Rauschunterdrückung",
+  echoCancellation: "Echounterdrückung"
+};
+
+const enabled = Object.entries(processingNames)
+  .filter(([key]) => actualSettings[key] === true)
+  .map(([, name]) => name);
+
+const unknown = Object.keys(processingNames)
+  .filter(key => actualSettings[key] === undefined);
+
+if (enabled.length) {
+  micInfo.textContent = `Achtung: Aktiv laut Browser: ${enabled.join(", ")}.`;
+} else if (unknown.length) {
+  micInfo.textContent =
+    "Der Browser meldet nicht alle Audioeinstellungen; das Abschalten ist nicht vollständig überprüfbar.";
+} else {
+  micInfo.textContent =
+    "Browser-Audioverarbeitung laut Geräteeinstellungen deaktiviert.";
+}
+
+console.table(actualSettings);
+        context = new (window.AudioContext || window.webkitAudioContext)();
+        analyser = context.createAnalyser();
+        analyser.fftSize = 2048;
+
+        context.createMediaStreamSource(stream).connect(analyser);
+
+        const data = new Float32Array(analyser.fftSize);
+        samples = [];
+        startedAt = Date.now();
+
+        startBtn.disabled = true;
+        stopBtn.disabled = false;
+        statusText.textContent = "Messung läuft …";
+
+        timer = setInterval(() => {
+          analyser.getFloatTimeDomainData(data);
+
+          let sum = 0;
+          for (const value of data) sum += value * value;
+
+          samples.push({
+            time: Date.now(),
+            power: sum / data.length
+          });
+
+          showAverage();
+        }, 100);
+
+        showAverage();
+      } catch (error) {
+        statusText.textContent = "Mikrofon nicht verfügbar – Berechtigung prüfen";
+        averageText.textContent = error.message || "";
+      }
+    });
+
+    stopBtn.addEventListener("click", async () => {
+      clearInterval(timer);
+      timer = null;
+
+      if (stream) stream.getTracks().forEach(track => track.stop());
+      if (context) await context.close();
+
+      stream = null;
+      context = null;
+      analyser = null;
+      startedAt = null;
+
+      startBtn.disabled = false;
+      stopBtn.disabled = true;
+
+      light.style.background = "#aab2bd";
+      light.style.boxShadow = "inset 0 0 18px #0003, 0 0 22px #0002";
+      statusText.textContent = "Messung beendet";
+      averageText.textContent = "— dBFS";
+      elapsedText.textContent = "Noch keine Messung";
+    });
+  </script>
+</body>
+</html>
